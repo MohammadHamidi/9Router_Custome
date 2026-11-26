@@ -408,7 +408,16 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     });
     } catch (err) { slot?.release(); throw err; }
 
-    if (result.success) return slot ? releaseWhenDone(result.response, slot.release) : result.response;
+    if (result.success) {
+      if (!slot) return result.response;
+      // A buffered (non-SSE) response is already complete, so it must not hold the slot until
+      // someone reads the body. For streams, a client that hangs up frees the slot at once
+      // instead of waiting for the 15-minute safety timer in releaseWhenDone.
+      const isStream = /text\/event-stream/i.test(result.response?.headers?.get?.("content-type") || "");
+      if (!isStream) { slot.release(); return result.response; }
+      request?.signal?.addEventListener("abort", slot.release, { once: true });
+      return releaseWhenDone(result.response, slot.release);
+    }
     slot?.release();
 
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
