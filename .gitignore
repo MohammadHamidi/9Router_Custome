@@ -130,4 +130,4 @@ secrets/
 *.db
 
 # dependencies in any folder
-node_modules/
+node_modules
