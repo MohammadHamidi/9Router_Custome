@@ -1,0 +1,60 @@
+services:
+  9router:
+    # Built from this checkout so the fork's features (chat page, request queue, privacy tunnel) are
+    # included. The upstream image decolua/9router does not contain them.
+    build: .
+    image: 9router-fork:local
+    container_name: 9router
+    restart: always
+    ports:
+      - "20128:20128"
+    volumes:
+      - 9router-data:/app/data
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /app/data
+      PORT: "20128"
+      HOSTNAME: "0.0.0.0"
+      NODE_ENV: production
+      HEADROOM_URL: http://headroom:8787
+      # Privacy tunnel: applied once on first start, and only when the privacy-tunnel profile is used
+      # (see docker/privacy-tunnel/README.md). Empty values leave the feature unconfigured.
+      PRIVACY_TUNNEL_PROXY_URL: ${PRIVACY_TUNNEL_PROXY_URL:-}
+      PRIVACY_TUNNEL_CONTROL_URL: ${PRIVACY_TUNNEL_CONTROL_URL:-}
+      PRIVACY_TUNNEL_CONTROL_TOKEN: ${TUNNEL_CONTROL_TOKEN:-}
+      PRIVACY_TUNNEL_ENABLED: ${PRIVACY_TUNNEL_ENABLED:-false}
+      # Sibling containers reached by name must not be tunnelled
+      PRIVACY_TUNNEL_NO_PROXY: ${PRIVACY_TUNNEL_NO_PROXY:-headroom,privacy-tunnel}
+    depends_on:
+      - headroom
+
+  headroom:
+    image: ghcr.io/chopratejas/headroom:latest
+    container_name: headroom
+    restart: always
+    ports:
+      - "127.0.0.1:8787:8787"
+
+  # Optional VPN container for the privacy tunnel. Started only with:  docker compose --profile privacy-tunnel up -d
+  privacy-tunnel:
+    profiles: ["privacy-tunnel"]
+    build: ./docker/privacy-tunnel
+    container_name: privacy-tunnel
+    restart: unless-stopped
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    environment:
+      # Required (16+ characters). The container refuses to start without it.
+      TUNNEL_CONTROL_TOKEN: ${TUNNEL_CONTROL_TOKEN:-}
+      # Premium login. Leave empty for the free profile; set both to switch to the pro profile.
+      TUNNEL_USERNAME: ${TUNNEL_USERNAME:-}
+      TUNNEL_PASSWORD: ${TUNNEL_PASSWORD:-}
+    volumes:
+      - ./vpn:/vpn   # free.ovpn / pro.ovpn go here; auth.txt is written here (mode 0600)
+    # No published ports: only containers on this Docker network can reach the proxy (8888) and the
+    # control API (9000). Do not publish them.
+
+volumes:
+  9router-data:
+    name: 9router-data

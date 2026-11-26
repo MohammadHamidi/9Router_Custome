@@ -1,0 +1,231 @@
+{
+  "startedAt": "2026-11-18T16:20:11.301Z",
+  "base": "http://localhost:20128",
+  "n": 3,
+  "models": [
+    "ag/gemini-3.8-flash-low",
+    "ag/gemini-3.1-pro-low",
+    "ag/claude-sonnet-5-5-low"
+  ],
+  "latency": {
+    "ag/gemini-3.8-flash-low": {
+      "ok": 3,
+      "fail": 0,
+      "p50": 37186.09287500001,
+      "p95": 42934.134375,
+      "mean": 37827.25770833334,
+      "lastErr": ""
+    },
+    "ag/gemini-3.1-pro-low": {
+      "ok": 0,
+      "fail": 3,
+      "p50": null,
+      "p95": null,
+      "mean": null,
+      "lastErr": "503 {\"error\":{\"message\":\"[antigravity/gemini-3.1-pro-low] [404]: {\\n  \\\"error\\\": {\\n    \\\"code\\\": 404,\\n    \\\"message\\\": \\\"Requested entity was not found.\\\",\\n    \\\"status\\\": \\\"NOT_FOUND\\\"\\n  }\\n}\\n (reset after 2m)\"}}"
+    },
+    "ag/claude-sonnet-5-5-low": {
+      "ok": 0,
+      "fail": 3,
+      "p50": null,
+      "p95": null,
+      "mean": null,
+      "lastErr": "503 {\"error\":{\"message\":\"[antigravity/claude-sonnet-5-5-low] [404]: {\\n  \\\"error\\\": {\\n    \\\"code\\\": 404,\\n    \\\"message\\\": \\\"Requested entity was not found.\\\",\\n    \\\"status\\\": \\\"NOT_FOUND\\\"\\n  }\\n}\\n (reset after 2m)\"}}"
+    }
+  },
+  "streaming": {
+    "ag/gemini-3.8-flash-low": {
+      "ok": 3,
+      "fail": 0,
+      "ttftP50": 46672.88908299999,
+      "totalP50": 46733.16958300001,
+      "doneMarker": "3/3",
+      "lastErr": ""
+    },
+    "ag/gemini-3.1-pro-low": {
+      "ok": 0,
+      "fail": 3,
+      "ttftP50": null,
+      "totalP50": null,
+      "doneMarker": "0/0",
+      "lastErr": "503 stream error"
+    },
+    "ag/claude-sonnet-5-5-low": {
+      "ok": 0,
+      "fail": 3,
+      "ttftP50": null,
+      "totalP50": null,
+      "doneMarker": "0/0",
+      "lastErr": "503 stream error"
+    }
+  },
+  "throughput": {
+    "ag/gemini-3.8-flash-low": {
+      "words": 257,
+      "totalMs": 33732.168125,
+      "ttft": 30526.124749999988,
+      "wordsPerSec": 80.16111135739058,
+      "completionTokens": 319,
+      "finish": "stop"
+    },
+    "ag/gemini-3.1-pro-low": {
+      "error": "503 stream error"
+    },
+    "ag/claude-sonnet-5-5-low": {
+      "error": "503 stream error"
+    }
+  },
+  "checks": [
+    {
+      "name": "plain chat answers",
+      "model": "ag/gemini-3.8-flash-low",
+      "pass": true,
+      "detail": "42",
+      "ms": 37585.74495799997
+    },
+    {
+      "name": "multi-turn context recall",
+      "model": "ag/gemini-3.8-flash-low",
+      "pass": true,
+      "detail": "Biscuit",
+      "ms": 44442.20399999997
+    },
+    {
+      "name": "system + developer messages kept",
+      "model": "ag/gemini-3.8-flash-low",
+      "pass": true,
+      "detail": "BRAVO Hello! ALPHA",
+      "ms": 18608.79108299996
+    },
+    {
+      "name": "stop sequence honored",
+      "model": "ag/gemini-3.8-flash-low",
+      "pass": true,
+      "detail": "1 2 3 4",
+      "ms": 13606.951791999978
+    },
+    {
+      "name": "max_completion_tokens caps output",
+      "model": "ag/gemini-3.8-flash-low",
+      "pass": false,
+      "detail": "finish=stop completion_tokens=5905",
+      "ms": 111055.426042
+    },
+    {
+      "name": "JSON mode returns valid JSON",
+      "model": "ag/gemini-3.8-flash-low",
+      "pass": "Paris",
+      "detail": "{\"city\": \"Paris\", \"country\": \"France\"}",
+      "ms": 67076.41804200003
+    },
+    {
+      "name": "json_schema output matches schema",
+      "model": "ag/gemini-3.8-flash-low",
+      "pass": true,
+      "detail": "{\"name\":\"Ada Lovelace\",\"age\":36}",
+      "ms": 19702.27683300001
+    },
+    {
+      "name": "tool call (tool_choice required)",
+      "model": "ag/gemini-3.8-flash-low",
+      "pass": true,
+      "detail": "get_weather {\"city\":\"Lisbon\"}",
+      "ms": 37386.41904200008
+    },
+    {
+      "name": "tool result round trip",
+      "model": "ag/gemini-3.8-flash-low",
+      "pass": true,
+      "detail": "The weather in Lisbon is currently sunny with a temperature of 23°C (73°F).",
+      "ms": 16279.341999999946
+    },
+    {
+      "name": "image input (red square)",
+      "model": "ag/gemini-3.8-flash-low",
+      "pass": true,
+      "detail": "Red",
+      "ms": 49900.898083999986
+    },
+    {
+      "name": "temperature 0 is repeatable (2 runs)",
+      "model": "ag/gemini-3.8-flash-low",
+      "pass": true,
+      "detail": "\"Red, yellow, blue\" vs \"Red, yellow, blue\"",
+      "ms": 103045.06183300004
+    },
+    {
+      "name": "omitted stream returns JSON",
+      "model": "ag/gemini-3.8-flash-low",
+      "pass": true,
+      "detail": "200 application/json",
+      "ms": 22103.087040999904
+    },
+    {
+      "name": "invalid key rejected",
+      "model": "ag/gemini-3.8-flash-low",
+      "pass": true,
+      "detail": "HTTP 401",
+      "ms": 17.702916999929585
+    },
+    {
+      "name": "claude: plain chat",
+      "model": "ag/claude-sonnet-5-5-low",
+      "pass": false,
+      "detail": "503 {\"error\":{\"message\":\"[antigravity/claude-sonnet-5-5-low] [404]: {\\n  \\\"error\\\": {\\n    \\\"code\\\": 404,\\n    \\\"message\\\": \\\"Requested entity was not found.\\\",\\n    \\\"status\\\": \\\"NOT_FOUND\\\"\\n  }\\n}\\n (reset after 2m)\"}",
+      "ms": 765.7346670000115
+    },
+    {
+      "name": "claude: temperature 0 accepted",
+      "model": "ag/claude-sonnet-5-5-low",
+      "pass": false,
+      "detail": "503 {\"error\":{\"message\":\"[antigravity/claude-sonnet-5-5-low] [404]: {\\n  \\\"error\\\": {\\n    \\\"code\\\": 404,\\n    \\\"message\\\": \\\"Requested entity was not found.\\\",\\n    \\\"status\\\": \\\"NOT_FOUND\\\"\\n  }\\n}\\n (reset after 2m)\"}",
+      "ms": 45.510666999965906
+    },
+    {
+      "name": "claude: image input (red square)",
+      "model": "ag/claude-sonnet-5-5-low",
+      "pass": false,
+      "detail": "503 {\"error\":{\"message\":\"[antigravity/claude-sonnet-5-5-low] [404]: {\\n  \\\"error\\\": {\\n    \\\"code\\\": 404,\\n    \\\"message\\\": \\\"Requested entity was not found.\\\",\\n    \\\"status\\\": \\\"NOT_FOUND\\\"\\n  }\\n}\\n (reset after 2m)\"}",
+      "ms": 23.61420900002122
+    },
+    {
+      "name": "claude: tool call (required)",
+      "model": "ag/claude-sonnet-5-5-low",
+      "pass": false,
+      "detail": "503 {\"error\":{\"message\":\"[antigravity/claude-sonnet-5-5-low] [404]: {\\n  \\\"error\\\": {\\n    \\\"code\\\": 404,\\n    \\\"message\\\": \\\"Requested entity was not found.\\\",\\n    \\\"status\\\": \\\"NOT_FOUND\\\"\\n  }\\n}\\n (reset after 2m)\"}",
+      "ms": 33.18533300003037
+    },
+    {
+      "name": "claude: system+developer kept",
+      "model": "ag/claude-sonnet-5-5-low",
+      "pass": false,
+      "detail": "503 {\"error\":{\"message\":\"[antigravity/claude-sonnet-5-5-low] [404]: {\\n  \\\"error\\\": {\\n    \\\"code\\\": 404,\\n    \\\"message\\\": \\\"Requested entity was not found.\\\",\\n    \\\"status\\\": \\\"NOT_FOUND\\\"\\n  }\\n}\\n (reset after 2m)\"}",
+      "ms": 38.24774999998044
+    }
+  ],
+  "concurrency": {
+    "k": 3,
+    "wallMs": 41266.32329099998,
+    "okCount": 3,
+    "each": [
+      {
+        "status": 200,
+        "ms": 23588.184082999942
+      },
+      {
+        "status": 200,
+        "ms": 41265.27187499998
+      },
+      {
+        "status": 200,
+        "ms": 21902.914709000033
+      }
+    ]
+  },
+  "gateway": {
+    "p50": 14.921458999999999,
+    "p95": 63.848333,
+    "mean": 18.438138799999997
+  },
+  "finishedAt": "2026-11-18T16:34:42.152Z"
+}
