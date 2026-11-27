@@ -26,8 +26,25 @@ services:
       PRIVACY_TUNNEL_ENABLED: ${PRIVACY_TUNNEL_ENABLED:-false}
       # Sibling containers reached by name must not be tunnelled
       PRIVACY_TUNNEL_NO_PROXY: ${PRIVACY_TUNNEL_NO_PROXY:-headroom,privacy-tunnel}
+      # Default embedding model: seeded as a connection + alias on server start (src/lib/embeddingBoot.js).
+      # Clear EMBEDDING_SERVICE_URL in .env to turn the seed off.
+      EMBEDDING_SERVICE_URL: ${EMBEDDING_SERVICE_URL:-http://embeddings:80/v1}
+      EMBEDDING_SERVICE_MODEL: ${EMBEDDING_SERVICE_MODEL:-paraphrase-multilingual-MiniLM-L12-v2}
     depends_on:
       - headroom
+      - embeddings
+
+  # Default embedding model for /v1/embeddings (384 dimensions, multilingual). Hugging Face
+  # text-embeddings-inference serves an OpenAI-style /v1/embeddings. Not published on any port:
+  # only 9router reaches it, over the compose network. The model downloads on first start
+  # (about 0.5 GB, cached in the embeddings-cache volume), so embedding calls fail until then.
+  embeddings:
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8
+    container_name: embeddings
+    restart: always
+    command: ["--model-id", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2", "--port", "80"]
+    volumes:
+      - embeddings-cache:/data
 
   headroom:
     image: ghcr.io/chopratejas/headroom:latest
@@ -58,3 +75,5 @@ services:
 volumes:
   9router-data:
     name: 9router-data
+  embeddings-cache:
+    name: embeddings-cache

@@ -8,6 +8,10 @@ export async function register() {
     const { restorePrivacyTunnel } = await import("@/lib/privacyTunnelBoot.js");
     await restorePrivacyTunnel();
 
+    // Default embedding model: seed its connection and alias from the deploy environment.
+    const { seedDefaultEmbedding } = await import("@/lib/embeddingBoot.js");
+    await seedDefaultEmbedding();
+
     // Server-only: lets capabilities.js read the synced catalog without pulling
     // node:fs into the dashboard's browser bundle.
     const { installCatalogSource } = await import("open-sse/providers/catalogOverride.js");
