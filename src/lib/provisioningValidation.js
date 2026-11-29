@@ -15,6 +15,8 @@ export const MAX_KEY_LABEL = 200;
 export const MAX_DISPLAY_NAME = 128;
 export const MAX_LABELS = 20;
 export const MAX_LABEL_VALUE = 128;
+export const MAX_LIMIT_VALUE = 1000;
+const LIMIT_FIELDS = ["maxConcurrentRequests", "maxQueuedRequests"];
 
 const fail = (error) => ({ ok: false, error });
 const ok = (value) => ({ ok: true, value });
@@ -64,6 +66,23 @@ function validateAllowModels(value) {
   return ok(normalizeAllowList(value));
 }
 
+/** `limits`: each field an integer 1..MAX_LIMIT_VALUE, or null (= gateway default). Absent = keep. */
+function validateLimits(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return fail("limits must be an object");
+  const unknown = rejectUnknown(value, LIMIT_FIELDS);
+  if (unknown) return fail(`limits: ${unknown.error}`);
+  const out = {};
+  for (const f of LIMIT_FIELDS) {
+    const v = value[f];
+    if (v === undefined) continue;
+    if (v !== null && !(Number.isInteger(v) && v >= 1 && v <= MAX_LIMIT_VALUE)) {
+      return fail(`limits.${f} must be an integer from 1 to ${MAX_LIMIT_VALUE}, or null for the default`);
+    }
+    out[f] = v;
+  }
+  return ok(out);
+}
+
 /**
  * PUT consumer body. A field that is ABSENT is left undefined, meaning "keep what is stored":
  * leaving `allowModels` out must never widen what existing keys may call. `[]` is the explicit
@@ -71,10 +90,10 @@ function validateAllowModels(value) {
  */
 export function validateConsumerInput(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return fail("body must be a JSON object");
-  const unknown = rejectUnknown(body, ["displayName", "labels", "allowModels", "reason"]);
+  const unknown = rejectUnknown(body, ["displayName", "labels", "allowModels", "limits", "reason"]);
   if (unknown) return unknown;
 
-  const value = { displayName: undefined, labels: undefined, allowModels: undefined, reason: null };
+  const value = { displayName: undefined, labels: undefined, allowModels: undefined, limits: undefined, reason: null };
   if (body.displayName !== undefined) {
     if (body.displayName === null) value.displayName = null;
     else {
@@ -92,6 +111,11 @@ export function validateConsumerInput(body) {
     const c = validateAllowModels(body.allowModels);
     if (!c.ok) return c;
     value.allowModels = c.value;
+  }
+  if (body.limits !== undefined) {
+    const c = validateLimits(body.limits);
+    if (!c.ok) return c;
+    value.limits = c.value;
   }
   const reason = validateReason(body.reason);
   if (!reason.ok) return reason;
@@ -122,4 +146,40 @@ export function validateRevokeInput(body) {
   if (unknown) return unknown;
   const reason = validateReason(body.reason);
   return reason.ok ? ok({ reason: reason.value }) : reason;
+}
+
+export const USAGE_DEFAULT_DAYS = 30;
+export const USAGE_MAX_DAYS = 366;
+const DAY_MS = 86_400_000;
+const DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/** Midnight UTC of a real `YYYY-MM-DD` day, or undefined (rejects 2026-02-30, which Date rolls over). */
+function dayToMs(day) {
+  const m = typeof day === "string" ? DAY_RE.exec(day) : null;
+  if (!m) return undefined;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const ms = Date.UTC(y, mo - 1, d);
+  const back = new Date(ms);
+  return back.getUTCFullYear() === y && back.getUTCMonth() === mo - 1 && back.getUTCDate() === d ? ms : undefined;
+}
+const msToDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+
+/**
+ * Usage period in UTC days, both ends inclusive (same rules as the STT gateway's contract):
+ * none -> last 30 days up to today; `from` alone -> to today; `to` without `from` -> error;
+ * at most 366 days. Returns the ISO instants to query as [fromIso, toIso).
+ */
+export function resolveUsagePeriod({ from, to }, nowMs = Date.now()) {
+  const today = msToDay(nowMs);
+  if (from === undefined) {
+    if (to !== undefined) return fail("to needs from");
+    from = msToDay(dayToMs(today) - (USAGE_DEFAULT_DAYS - 1) * DAY_MS);
+  }
+  const end = to ?? today;
+  const startMs = dayToMs(from);
+  const endMs = dayToMs(end);
+  if (startMs === undefined || endMs === undefined) return fail("from and to must be real days written YYYY-MM-DD");
+  if (endMs < startMs) return fail("to is before from");
+  if ((endMs - startMs) / DAY_MS + 1 > USAGE_MAX_DAYS) return fail(`a period can span at most ${USAGE_MAX_DAYS} days`);
+  return ok({ from, to: end, fromIso: new Date(startMs).toISOString(), toIso: new Date(endMs + DAY_MS).toISOString() });
 }

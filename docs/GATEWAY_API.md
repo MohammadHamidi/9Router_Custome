@@ -203,6 +203,31 @@ What this means for you:
   `f4f79a3`; before it, abandoned requests could hold slots for up to 15 minutes.
 - If the upstream call is already running when a client disconnects, it still runs to the end.
 
+### Per-consumer limits (keys made by the provisioning API)
+
+A key that belongs to a provisioning **consumer** (§13) gets two extra limits on top of the shared
+queue, so one Korsi instance cannot take every slot:
+
+| Limit | Default | Meaning |
+|---|---|---|
+| `maxConcurrentRequests` | `max(1, global slots − 1)`, so **1** with today's 2 slots | Requests of this consumer running at once, across all its keys |
+| `maxQueuedRequests` | `max(1, floor(max waiting / 5))`, so **10** with today's 50 | Requests of this consumer waiting in the queue |
+
+- Set them per consumer with `limits` in `PUT /consumers/{externalId}` (§13). `null` means "use the
+  default"; the default follows the queue settings, so it changes if the queue is reconfigured.
+- **No head-of-line blocking.** When a slot frees, the gateway admits the **oldest waiting request
+  whose consumer is under its cap**. A consumer at its cap waits, and requests from other
+  consumers (and from keys without a consumer) go ahead of it.
+- Over `maxQueuedRequests` → **HTTP 429** `rate_limit_exceeded` with `Retry-After`, at once,
+  without waiting. The shared limits (50 waiting, 180 s) still apply and give the same 429.
+- Keys without a consumer (dashboard keys, the CLI) are not limited per consumer: same behaviour as before.
+- These limits apply only where the queue applies: chat, `/v1/responses`, `/v1/messages`
+  and the Gemini `/v1beta` route when they go to a queued provider (Antigravity by default).
+  **Embeddings are not limited per consumer**: `/v1/embeddings` has no gateway queue at all
+  (the "own queue" in §12 is the embedding server's), and calls are short CPU work on the server.
+- A slot is released exactly once on every way out: finished reply, finished stream, client
+  disconnect (also mid-stream), upstream error, an exception, and the 15-minute safety limit.
+
 ---
 
 ## 8. Errors
@@ -301,7 +326,7 @@ Notes for services:
   Longer input is accepted but the quality of the vector drops, so split long documents into chunks.
 - **Cold start.** The model runs on the server's CPU. The first call after a restart took
   **~15 s**; later calls took about 2 s (**Verified**). Retry on a timeout.
-- **Own queue.** Embedding calls do not use the 2-slot chat queue from §7, but they share
+- **Own queue.** Embedding calls do not use the 2-slot chat queue or the per-consumer limits from §7, but they share
   the server's CPU, so send large batches in moderate pieces (tens of texts, not thousands).
 - **Not tested:** the maximum batch size, the maximum text length, and throughput under load.
 - The embedding server is not reachable from outside. All access goes through the gateway.
@@ -349,6 +374,8 @@ curl -X DELETE -H "$H" "$B/consumers/inst-1?reason=instance%20removed"   # revok
 | `GET /consumers/{externalId}/keys` | `200 {keys:[{id,label,keyPrefix,isActive,createdAt,revokedAt}]}` |
 | `POST …/keys/{keyId}/revoke` | `200`, idempotent (keeps the first `revokedAt`). `404` if the key is not this consumer's |
 | `DELETE /consumers/{externalId}` | `200 {externalId,disabledAt,revokedKeys}`, idempotent. `404` if it never existed |
+| `GET /consumers/{externalId}/usage?from=&to=` | `200` usage report (below). `404` unknown consumer. A disabled consumer still reports |
+| `GET /whoami` | `200 {service,contract,version,keySecretConfigured}` |
 
 Errors are `{"error":"…","code":"…"}` with `unauthorized` 401, `not_found` 404,
 `consumer_disabled` 409, `invalid_request` 422, `rate_limited` 429, `internal_error` 500.
@@ -365,6 +392,36 @@ Rules worth knowing:
   then mint a new one. `label` is stored and returned exactly as sent.
 - Every change is written to an audit table in the same transaction. It never holds a token or a key.
 - Keys made this way appear in the dashboard as `korsi:<externalId>:<label>`.
+- **`limits`** (optional, in `PUT`): `{"maxConcurrentRequests": 1, "maxQueuedRequests": 10}`, each an
+  integer 1–1000 or `null` (= the gateway default, see §7). Leaving `limits`, or one of its fields,
+  out of a later `PUT` keeps the stored value. Every consumer response carries `limits`
+  (`null` = default). Unknown fields inside `limits` are rejected.
+- **Key format:** `sk-<machineId 16 hex>-<keyId>-<check 8 hex>`. New keys have a 32-hex `keyId`
+  (128 bits from `crypto.randomBytes`); keys made before this change have a 6-character `keyId` and
+  keep working. A key is valid because it is stored and active, not because of its shape, so treat
+  the key as an opaque string.
+- **`keySecretConfigured`** in `whoami` is `false` when the server runs without its own
+  `API_KEY_SECRET` (it then uses a public built-in value for the key check digits). Keys still work;
+  set the variable on the server. The value itself is never returned.
+
+**Usage report:** `GET /consumers/{externalId}/usage?from=YYYY-MM-DD&to=YYYY-MM-DD`
+
+```json
+{ "externalId": "inst-1", "from": "2026-11-01", "to": "2026-11-29", "timezone": "UTC", "disabledAt": null,
+  "totals":  { "requests": 12, "promptTokens": 9000, "completionTokens": 800, "cachedTokens": 0, "cost": 0 },
+  "byModel": [ { "model": "gemini-3.8-flash", "provider": "antigravity", "requests": 12, "promptTokens": 9000, "completionTokens": 800, "cachedTokens": 0, "cost": 0 } ] }
+```
+
+- Days are UTC calendar days, both ends inclusive. No dates → the last 30 days up to today.
+  `from` alone → `from` to today. `to` without `from`, a date that is not a real day, `to`
+  before `from`, or more than 366 days → `422 invalid_request`.
+- It adds up the usage of **every key the consumer ever had**, revoked keys included.
+- What counts: each finished chat, streaming chat, `/v1/responses`, `/v1/messages` and embeddings
+  call that reported token usage (one row in the usage log per call). Calls refused before reaching
+  the provider (401, 403, 429 from the queue) and calls that failed upstream are not counted.
+  A stream the client dropped before its last event is usually not counted, since the provider
+  sends usage with the last event.
+- `cost` is the gateway's own estimate from its pricing table; `0` when the model has no price set.
 
 ---
 

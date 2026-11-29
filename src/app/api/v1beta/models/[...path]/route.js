@@ -102,6 +102,8 @@ export async function POST(request, { params }) {
       method: "POST",
       headers: request.headers,
       body: JSON.stringify(convertedBody),
+      // Keep the client's abort signal so a hang-up frees the queue slot at once.
+      signal: request.signal,
     });
 
     const response = await handleChat(newRequest);

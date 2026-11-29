@@ -25,6 +25,11 @@ function toConsumer(row) {
     displayName: row.displayName ?? null,
     labels: parseJson(row.labels, {}),
     allowModels: parseJson(row.allowModels, []),
+    // null = the gateway default, derived from the queue settings (see consumerGateLimits).
+    limits: {
+      maxConcurrentRequests: row.maxConcurrentRequests ?? null,
+      maxQueuedRequests: row.maxQueuedRequests ?? null,
+    },
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     disabledAt: row.disabledAt ?? null,
@@ -72,8 +77,9 @@ export async function upsertConsumer(externalId, input) {
 
     if (!row) {
       db.run(
-        `INSERT INTO consumers(externalId, displayName, labels, allowModels, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?)`,
-        [externalId, input.displayName ?? null, stringifyJson(input.labels ?? {}), stringifyJson(input.allowModels ?? []), now, now]
+        `INSERT INTO consumers(externalId, displayName, labels, allowModels, maxConcurrentRequests, maxQueuedRequests, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+        [externalId, input.displayName ?? null, stringifyJson(input.labels ?? {}), stringifyJson(input.allowModels ?? []),
+          input.limits?.maxConcurrentRequests ?? null, input.limits?.maxQueuedRequests ?? null, now, now]
       );
       audit(db, "consumer.upsert", externalId, null, input.reason);
       result = { code: "created", consumer: toConsumer(db.get(`SELECT * FROM consumers WHERE externalId = ?`, [externalId])) };
@@ -87,16 +93,20 @@ export async function upsertConsumer(externalId, input) {
       displayName: input.displayName !== undefined ? input.displayName : current.displayName,
       labels: input.labels !== undefined ? input.labels : current.labels,
       allowModels: input.allowModels !== undefined ? input.allowModels : current.allowModels,
+      // Each limit left out keeps its stored value; null resets it to the default.
+      limits: { ...current.limits, ...(input.limits || {}) },
     };
     const changed =
+      stringifyJson(next.limits) !== stringifyJson(current.limits) ||
       next.displayName !== current.displayName ||
       stringifyJson(next.labels) !== stringifyJson(current.labels) ||
       stringifyJson(next.allowModels) !== stringifyJson(current.allowModels);
 
     if (changed) {
       db.run(
-        `UPDATE consumers SET displayName = ?, labels = ?, allowModels = ?, updatedAt = ? WHERE externalId = ?`,
-        [next.displayName, stringifyJson(next.labels), stringifyJson(next.allowModels), now, externalId]
+        `UPDATE consumers SET displayName = ?, labels = ?, allowModels = ?, maxConcurrentRequests = ?, maxQueuedRequests = ?, updatedAt = ? WHERE externalId = ?`,
+        [next.displayName, stringifyJson(next.labels), stringifyJson(next.allowModels),
+          next.limits.maxConcurrentRequests, next.limits.maxQueuedRequests, now, externalId]
       );
       // Model access follows the consumer: its live keys change in the same transaction.
       if (stringifyJson(next.allowModels) !== stringifyJson(current.allowModels)) {
@@ -134,7 +144,7 @@ export async function createConsumerKey(externalId, { label, reason }, machineId
     )?.n ?? 0;
     if (active >= MAX_ACTIVE_KEYS_PER_CONSUMER) { result = { code: "too_many_keys" }; return; }
 
-    // keyId is only 6 random characters, so check for a clash instead of failing the whole call.
+    // A clash is practically impossible (128-bit keyId) but cheap to rule out.
     let generated = null;
     for (let i = 0; i < KEY_GENERATION_ATTEMPTS && !generated; i++) {
       const candidate = generateApiKeyWithMachine(machineId);
@@ -218,4 +228,64 @@ export async function deleteConsumer(externalId, reason) {
     result = { code: "ok", externalId, disabledAt, revokedKeys: live.length };
   });
   return result;
+}
+
+/**
+ * The consumer that owns a presented API key, with its stored queue limits, for the request gate.
+ * null for a key without a consumer (dashboard keys, CLI) or an unknown key.
+ * @returns {Promise<{externalId:string, maxConcurrentRequests:number|null, maxQueuedRequests:number|null}|null>}
+ */
+export async function getKeyConsumerLimits(key) {
+  if (!key) return null;
+  const db = await getAdapter();
+  const row = db.get(
+    `SELECT c.externalId, c.maxConcurrentRequests, c.maxQueuedRequests FROM apiKeys k JOIN consumers c ON c.externalId = k.externalId WHERE k.key = ?`,
+    [key]
+  );
+  return row ? { externalId: row.externalId, maxConcurrentRequests: row.maxConcurrentRequests ?? null, maxQueuedRequests: row.maxQueuedRequests ?? null } : null;
+}
+
+const emptyUsage = () => ({ requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, cost: 0 });
+
+/**
+ * Usage of every key the consumer ever had (revoked ones included) between two UTC instants
+ * [fromIso, toIso). One usage row = one finished call that reported tokens.
+ * @returns {Promise<{code:"ok"|"not_found", consumer?:object, totals?:object, byModel?:object[]}>}
+ */
+export async function getConsumerUsage(externalId, fromIso, toIso) {
+  const db = await getAdapter();
+  const consumer = toConsumer(db.get(`SELECT * FROM consumers WHERE externalId = ?`, [externalId]));
+  if (!consumer) return { code: "not_found" };
+  // shortcut: rows are summed in JS (cached tokens live in a JSON column and sql.js may lack JSON1);
+  // move to SQL aggregation if one consumer ever has millions of rows in a period.
+  const rows = db.all(
+    `SELECT u.provider, u.model, u.promptTokens, u.completionTokens, u.cost, u.tokens
+       FROM usageHistory u JOIN apiKeys k ON k.key = u.apiKey
+      WHERE k.externalId = ? AND u.timestamp >= ? AND u.timestamp < ?`,
+    [externalId, fromIso, toIso]
+  );
+  const totals = emptyUsage();
+  const byModel = new Map();
+  for (const r of rows) {
+    const t = parseJson(r.tokens, {});
+    const add = {
+      promptTokens: r.promptTokens || 0,
+      completionTokens: r.completionTokens || 0,
+      // Same reading as the dashboard's daily aggregation (usageRepo.aggregateEntryToDay).
+      cachedTokens: t.cached_tokens || t.cache_read_input_tokens || 0,
+      cost: r.cost || 0,
+    };
+    const id = `${r.provider || ""}|${r.model || ""}`;
+    if (!byModel.has(id)) byModel.set(id, { model: r.model ?? null, provider: r.provider ?? null, ...emptyUsage() });
+    for (const target of [totals, byModel.get(id)]) {
+      target.requests += 1;
+      for (const [k, v] of Object.entries(add)) target[k] += v;
+    }
+  }
+  return {
+    code: "ok",
+    consumer,
+    totals,
+    byModel: [...byModel.values()].sort((a, b) => b.requests - a.requests || b.promptTokens - a.promptTokens),
+  };
 }

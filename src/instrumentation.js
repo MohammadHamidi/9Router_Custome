@@ -3,6 +3,12 @@ export async function register() {
     const { initConsoleLogCapture } = await import("@/lib/consoleLogBuffer");
     initConsoleLogCapture();
 
+    // Never fail startup over this (that would take the gateway down); say it loudly instead.
+    const { isApiKeySecretConfigured } = await import("@/shared/utils/apiKey");
+    if (!isApiKeySecretConfigured()) {
+      console.warn("[SECURITY] API_KEY_SECRET is not set (or is the public default). Existing keys keep working, but set a long random API_KEY_SECRET in the server's .env.");
+    }
+
     // Privacy tunnel: seed from the deploy environment and restore the saved switch before any
     // request is served (this hook runs at server start, not on the first page view).
     const { restorePrivacyTunnel } = await import("@/lib/privacyTunnelBoot.js");

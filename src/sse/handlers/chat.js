@@ -5,7 +5,6 @@ import {
   markAccountUnavailable,
   markReauthRequired,
   clearAccountError,
-  extractApiKey,
   isValidApiKey,
 } from "../services/auth.js";
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
@@ -26,11 +25,12 @@ import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
-import { getRequestGate, resolveQueueConfig, releaseWhenDone, GATE_ERROR } from "open-sse/services/requestGate.js";
+import { getRequestGate, resolveQueueConfig, runInSlot, consumerGateLimits, GATE_ERROR } from "open-sse/services/requestGate.js";
+import { getKeyConsumerLimits } from "@/lib/db/repos/provisioningRepo.js";
 import { setPrivacyTunnel } from "open-sse/services/privacyTunnel.js";
 import { ANTIGRAVITY_NO_PROJECT_MESSAGE } from "open-sse/services/antigravityVerification.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
-import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
+import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels, extractClientApiKey } from "../services/keyAccess.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
 
 /**
@@ -69,7 +69,9 @@ export async function handleChat(request, clientRawRequest = null, options = {})
 
   // Log API key (masked)
   const authHeader = request.headers.get("Authorization");
-  const apiKey = extractApiKey(request);
+  // Same sources and order as the middleware that authorizes the call (Bearer, x-api-key,
+  // x-goog-api-key, ?key=), so usage and per-consumer limits see the key that was actually used.
+  const apiKey = extractClientApiKey(request);
   if (authHeader && apiKey) {
     const masked = log.maskKey(apiKey);
     log.debug("AUTH", `API Key: ${masked}`);
@@ -341,11 +343,13 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     let slot = null;
     if (queueCfg.enabled && credentials.connectionId && credentials.connectionId !== "noauth") {
       try {
-        slot = await getRequestGate().acquire(`${provider}:${credentials.connectionId}`, { ...queueCfg, signal: request?.signal });
+        // Keys of a provisioning consumer also get its per-consumer limits; other keys are unchanged.
+        const consumer = consumerGateLimits(await getKeyConsumerLimits(apiKey), queueCfg);
+        slot = await getRequestGate().acquire(`${provider}:${credentials.connectionId}`, { ...queueCfg, consumer, signal: request?.signal });
         if (slot.waitedMs >= 1000) log.info("QUEUE", `[${provider}/${model}] waited ${Math.round(slot.waitedMs)}ms for a free slot on ACC:${credentials.connectionName}`);
       } catch (err) {
         if (err?.code === GATE_ERROR.ABORTED) return errorResponse(499, "Client closed the request while it was queued");
-        if (err?.code === GATE_ERROR.QUEUE_FULL || err?.code === GATE_ERROR.QUEUE_TIMEOUT) {
+        if (err?.code === GATE_ERROR.QUEUE_FULL || err?.code === GATE_ERROR.CONSUMER_QUEUE_FULL || err?.code === GATE_ERROR.QUEUE_TIMEOUT) {
           log.warn("QUEUE", `[${provider}/${model}] ${err.message}`);
           return errorResponse(HTTP_STATUS.RATE_LIMITED, `[${provider}/${model}] Request queue is busy: ${err.message}. Try again shortly.`, { "Retry-After": String(Math.ceil((err.retryAfterMs || 1000) / 1000)) });
         }
@@ -353,9 +357,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
     }
 
-    let result;
-    try {
-    result = await handleChatCore({
+    // Slot released exactly once on every path (see runInSlot); a stream holds it until it ends.
+    const result = await runInSlot(slot, request?.signal, async () => handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },
       credentials: refreshedCredentials,
@@ -405,20 +408,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         // "Consecutive" strikes: a success clears the breaker for this pair.
         clearAntigravityStrikes(credentials.connectionId, model);
       }
-    });
-    } catch (err) { slot?.release(); throw err; }
+    }));
 
-    if (result.success) {
-      if (!slot) return result.response;
-      // A buffered (non-SSE) response is already complete, so it must not hold the slot until
-      // someone reads the body. For streams, a client that hangs up frees the slot at once
-      // instead of waiting for the 15-minute safety timer in releaseWhenDone.
-      const isStream = /text\/event-stream/i.test(result.response?.headers?.get?.("content-type") || "");
-      if (!isStream) { slot.release(); return result.response; }
-      request?.signal?.addEventListener("abort", slot.release, { once: true });
-      return releaseWhenDone(result.response, slot.release);
-    }
-    slot?.release();
+    if (result.success) return result.response;
 
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;

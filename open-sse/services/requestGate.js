@@ -15,6 +15,7 @@
 
 export const GATE_ERROR = Object.freeze({
   QUEUE_FULL: "QUEUE_FULL",
+  CONSUMER_QUEUE_FULL: "CONSUMER_QUEUE_FULL",
   QUEUE_TIMEOUT: "QUEUE_TIMEOUT",
   ABORTED: "ABORTED",
 });
@@ -26,9 +27,19 @@ function gateError(code, message, retryAfterMs) {
   return err;
 }
 
+/**
+ * Per-consumer limits (provisioning consumers, one per Korsi instance). A consumer's counters span
+ * every key of the gate, so its cap holds across upstream accounts. Admission is "oldest waiter
+ * whose consumer is under its cap", so a capped consumer never blocks the requests queued behind it.
+ * A waiter without `consumer` (dashboard keys, CLI) is limited only by the key's own limits.
+ *
+ * Waiter states: queued -> admitted (counted in inFlight) -> released; queued -> rejected | aborted.
+ */
 export function createRequestGate({ now = () => Date.now(), setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   /** @type {Map<string, {inFlight:number, queue:Array, lastStart:number, timer:any}>} */
   const states = new Map();
+  /** @type {Map<string, {inFlight:number, queued:number}>} */
+  const consumers = new Map();
 
   const stateFor = (key) => {
     let s = states.get(key);
@@ -37,34 +48,54 @@ export function createRequestGate({ now = () => Date.now(), setTimer = setTimeou
   };
   const gc = (key, s) => { if (s.inFlight === 0 && s.queue.length === 0 && !s.timer) states.delete(key); };
 
+  const consumerFor = (id) => {
+    let c = consumers.get(id);
+    if (!c) { c = { inFlight: 0, queued: 0 }; consumers.set(id, c); }
+    return c;
+  };
+  const consumerAdd = (consumer, field, delta) => {
+    if (!consumer) return;
+    const c = consumerFor(consumer.id);
+    c[field] = Math.max(0, c[field] + delta);
+    if (c.inFlight === 0 && c.queued === 0) consumers.delete(consumer.id);
+  };
+  const underCap = (w) => !w.consumer || (consumers.get(w.consumer.id)?.inFlight ?? 0) < w.consumer.maxConcurrent;
+
   function pump(key) {
     const s = states.get(key);
     if (!s || s.timer) return;
     while (s.queue.length > 0) {
-      const head = s.queue[0];
-      if (s.inFlight >= head.maxConcurrent) return; // a release() will pump again
-      const wait = Math.max(0, s.lastStart + head.minIntervalMs - now());
+      if (s.inFlight >= s.queue[0].maxConcurrent) return; // a release() will pump again
+      const i = s.queue.findIndex(underCap);
+      if (i < 0) break; // every waiter's consumer is at its cap; their release() pumps again
+      const next = s.queue[i];
+      const wait = Math.max(0, s.lastStart + next.minIntervalMs - now());
       if (wait > 0) {
         s.timer = setTimer(() => { s.timer = null; pump(key); }, wait);
         return;
       }
-      s.queue.shift();
-      head.cleanup();
+      s.queue.splice(i, 1);
+      next.cleanup();
+      consumerAdd(next.consumer, "queued", -1);
+      consumerAdd(next.consumer, "inFlight", 1);
       s.inFlight++;
       s.lastStart = now();
-      head.resolve({ waitedMs: now() - head.enqueuedAt, release: makeRelease(key, s) });
+      next.resolve({ waitedMs: now() - next.enqueuedAt, release: makeRelease(key, s, next.consumer) });
     }
     gc(key, s);
   }
 
-  function makeRelease(key, s) {
+  function makeRelease(key, s, consumer) {
     let released = false;
     return () => {
       if (released) return;
       released = true;
       s.inFlight = Math.max(0, s.inFlight - 1);
+      consumerAdd(consumer, "inFlight", -1);
       pump(key);
       gc(key, s);
+      // The consumer may have waiters on other accounts that only its cap was holding back.
+      if (consumer) for (const k of [...states.keys()]) if (k !== key) pump(k);
     };
   }
 
@@ -73,20 +104,25 @@ export function createRequestGate({ now = () => Date.now(), setTimer = setTimeou
    * request is completely finished (for streams: when the stream ends or is cancelled).
    *
    * @param {string} key
-   * @param {{maxConcurrent?:number, minIntervalMs?:number, maxQueue?:number, maxWaitMs?:number, signal?:AbortSignal}} [opts]
+   * @param {{maxConcurrent?:number, minIntervalMs?:number, maxQueue?:number, maxWaitMs?:number, signal?:AbortSignal,
+   *          consumer?:{id:string, maxConcurrent:number, maxQueued:number}|null}} [opts]
    */
   function acquire(key, opts = {}) {
-    const { maxConcurrent = 1, minIntervalMs = 0, maxQueue = 50, maxWaitMs = 120000, signal } = opts;
+    const { maxConcurrent = 1, minIntervalMs = 0, maxQueue = 50, maxWaitMs = 120000, signal, consumer = null } = opts;
     const s = stateFor(key);
 
-    if (signal?.aborted) return Promise.reject(gateError(GATE_ERROR.ABORTED, "Request aborted before it started"));
+    if (signal?.aborted) { gc(key, s); return Promise.reject(gateError(GATE_ERROR.ABORTED, "Request aborted before it started")); }
+    if (consumer && (consumers.get(consumer.id)?.queued ?? 0) >= consumer.maxQueued) {
+      gc(key, s);
+      return Promise.reject(gateError(GATE_ERROR.CONSUMER_QUEUE_FULL, `Too many queued requests for this consumer (${consumer.maxQueued})`, Math.max(1000, minIntervalMs)));
+    }
     if (s.queue.length >= maxQueue) {
       gc(key, s);
       return Promise.reject(gateError(GATE_ERROR.QUEUE_FULL, `Too many queued requests (${s.queue.length})`, Math.max(1000, minIntervalMs * s.queue.length)));
     }
 
     return new Promise((resolve, reject) => {
-      const waiter = { maxConcurrent, minIntervalMs, enqueuedAt: now(), resolve, reject, cleanup: () => {} };
+      const waiter = { maxConcurrent, minIntervalMs, consumer, enqueuedAt: now(), resolve, reject, cleanup: () => {} };
       let waitTimer = null;
       let onAbort = null;
       waiter.cleanup = () => {
@@ -95,7 +131,9 @@ export function createRequestGate({ now = () => Date.now(), setTimer = setTimeou
       };
       const leave = (err) => {
         const i = s.queue.indexOf(waiter);
-        if (i >= 0) s.queue.splice(i, 1);
+        if (i < 0) return; // already admitted; cleanup() normally prevents this
+        s.queue.splice(i, 1);
+        consumerAdd(consumer, "queued", -1);
         waiter.cleanup();
         reject(err);
         gc(key, s);
@@ -109,6 +147,7 @@ export function createRequestGate({ now = () => Date.now(), setTimer = setTimeou
         signal.addEventListener("abort", onAbort, { once: true });
       }
       s.queue.push(waiter);
+      consumerAdd(consumer, "queued", 1);
       pump(key);
     });
   }
@@ -119,7 +158,26 @@ export function createRequestGate({ now = () => Date.now(), setTimer = setTimeou
     return s ? { inFlight: s.inFlight, queued: s.queue.length } : { inFlight: 0, queued: 0 };
   }
 
-  return { acquire, getLoad, _states: states };
+  function getConsumerLoad(id) {
+    const c = consumers.get(id);
+    return c ? { inFlight: c.inFlight, queued: c.queued } : { inFlight: 0, queued: 0 };
+  }
+
+  return { acquire, getLoad, getConsumerLoad, _states: states, _consumers: consumers };
+}
+
+/**
+ * Gate limits for a consumer, from its stored limits (null = default) and the provider's queue
+ * config. Defaults leave room for others: one slot fewer than the global limit, a fifth of the queue.
+ * @param {{externalId:string, maxConcurrentRequests?:number|null, maxQueuedRequests?:number|null}|null} stored
+ */
+export function consumerGateLimits(stored, queueCfg) {
+  if (!stored?.externalId) return null;
+  return {
+    id: stored.externalId,
+    maxConcurrent: stored.maxConcurrentRequests ?? Math.max(1, (queueCfg?.maxConcurrent ?? 1) - 1),
+    maxQueued: stored.maxQueuedRequests ?? Math.max(1, Math.floor((queueCfg?.maxQueue ?? 50) / 5)),
+  };
 }
 
 // One gate per server process, shared by every route bundle.
@@ -177,4 +235,26 @@ export function releaseWhenDone(response, release, { maxHoldMs = 15 * 60 * 1000 
     },
   });
   return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
+/**
+ * Run an upstream call inside a held slot and release it exactly once, whatever happens:
+ * thrown error, upstream failure, buffered reply (released at once), or a stream (released when
+ * it ends, errors, is cancelled, the client aborts, or the safety limit in releaseWhenDone fires).
+ * With no slot (queue off) the call runs unchanged.
+ */
+export async function runInSlot(slot, signal, run, holdOpts) {
+  if (!slot) return run();
+  let result;
+  try { result = await run(); } catch (err) { slot.release(); throw err; }
+  if (!result?.success) { slot.release(); return result; }
+  // A buffered (non-SSE) response is already complete, so it must not hold the slot until
+  // someone reads the body. For streams, a client that hangs up frees the slot at once
+  // instead of waiting for the safety timer in releaseWhenDone.
+  const isStream = /text\/event-stream/i.test(result.response?.headers?.get?.("content-type") || "");
+  if (!isStream) { slot.release(); return result; }
+  if (signal?.aborted) slot.release();
+  else signal?.addEventListener?.("abort", slot.release, { once: true });
+  result.response = releaseWhenDone(result.response, slot.release, holdOpts);
+  return result;
 }

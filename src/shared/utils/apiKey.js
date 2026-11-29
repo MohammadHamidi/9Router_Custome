@@ -1,17 +1,25 @@
 import crypto from "crypto";
 
-const API_KEY_SECRET = process.env.API_KEY_SECRET || "endpoint-proxy-api-key-secret";
+// Public built-in value: keys still work with it (they are validated by DB lookup), but the check
+// digits are then forgeable. Startup warns and /api/provisioning/v1/whoami reports it.
+const DEFAULT_API_KEY_SECRET = "endpoint-proxy-api-key-secret";
+const API_KEY_SECRET = process.env.API_KEY_SECRET || DEFAULT_API_KEY_SECRET;
+
+// 16 random bytes = 128 bits, hex so it never contains the "-" separator.
+// Keys made before this have a 6-character keyId; parseApiKey accepts both.
+const KEY_ID_BYTES = 16;
+
+/** True when the server has its own API_KEY_SECRET (never exposes the value). */
+export function isApiKeySecretConfigured() {
+  const v = process.env.API_KEY_SECRET;
+  return Boolean(v) && v !== DEFAULT_API_KEY_SECRET;
+}
 
 /**
- * Generate 6-char random keyId
+ * Generate a 32-hex-char keyId from the OS CSPRNG.
  */
 function generateKeyId() {
-  const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
-  let result = "";
-  for (let i = 0; i < 6; i++) {
-    result += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return result;
+  return crypto.randomBytes(KEY_ID_BYTES).toString("hex");
 }
 
 /**
@@ -41,7 +49,8 @@ export function generateApiKeyWithMachine(machineId) {
 /**
  * Parse API key and extract machineId + keyId
  * Supports both formats:
- * - New: sk-{machineId}-{keyId}-{crc8}
+ * - New: sk-{machineId}-{keyId}-{crc8}  (keyId: 32 hex chars, or 6 chars for keys made earlier;
+ *   the length is not checked, so both stay valid)
  * - Old: sk-{random8}
  * @param {string} apiKey
  * @returns {{ machineId: string, keyId: string, isNewFormat: boolean } | null}

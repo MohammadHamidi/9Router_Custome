@@ -142,7 +142,7 @@ describe("keys", () => {
     await put("inst-5", { allowModels: ["ag/gemini-3.8-flash"] });
     const made = await mint("inst-5", { label: "korsi-op:abc", reason: "deploy" });
     expect(made.status).toBe(201);
-    expect(made.json.key).toMatch(/^sk-abcdef0123456789-[a-z0-9]{6}-[0-9a-f]{8}$/);
+    expect(made.json.key).toMatch(/^sk-abcdef0123456789-[0-9a-f]{32}-[0-9a-f]{8}$/); // 128-bit keyId
     expect(made.json).toMatchObject({ label: "korsi-op:abc", access: { restricted: true, allow: ["ag/gemini-3.8-flash"] } });
 
     const listed = await list("inst-5");
