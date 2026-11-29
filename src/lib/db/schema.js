@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -87,8 +87,40 @@ export const TABLES = {
       // syncSchemaFromTables() on boot; existing rows read as unrestricted (0).
       accessRestricted: "INTEGER DEFAULT 0",
       accessAllow: "TEXT",
+      // Provisioning API (migration 002). All nullable: keys made in the dashboard leave them empty.
+      externalId: "TEXT",
+      label: "TEXT",
+      createdBy: "TEXT",
+      revokedAt: "TEXT",
+      revokeReason: "TEXT",
     },
+    // idx_ak_external is created by migration 002, not listed here: migration 001 replays this
+    // list on an old unversioned database, where the externalId column does not exist yet.
     indexes: ["CREATE INDEX IF NOT EXISTS idx_ak_key ON apiKeys(key)"],
+  },
+  // Customers of the provisioning API: one row per external instance (migration 002).
+  consumers: {
+    columns: {
+      externalId: "TEXT PRIMARY KEY",
+      displayName: "TEXT",
+      labels: "TEXT",
+      allowModels: "TEXT",
+      createdAt: "TEXT NOT NULL",
+      updatedAt: "TEXT NOT NULL",
+      disabledAt: "TEXT",
+    },
+  },
+  // Append-only record of provisioning changes. Never holds a token or a key.
+  provisioningAudit: {
+    columns: {
+      id: "INTEGER PRIMARY KEY AUTOINCREMENT",
+      at: "TEXT NOT NULL",
+      action: "TEXT NOT NULL",
+      externalId: "TEXT",
+      keyId: "TEXT",
+      reason: "TEXT",
+    },
+    indexes: ["CREATE INDEX IF NOT EXISTS idx_pa_external ON provisioningAudit(externalId)"],
   },
   combos: {
     columns: {

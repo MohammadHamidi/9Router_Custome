@@ -308,7 +308,67 @@ Notes for services:
 
 ---
 
-## 13. Not yet verified
+## 13. Provisioning API (control plane only)
+
+For the Korsi control plane, not for services. It creates a **consumer** per Korsi instance and
+issues, lists and revokes that consumer's API keys, so no one needs the dashboard.
+
+**It is off by default.** While `PROVISIONING_TOKEN_SHA256` is empty on the server, every
+`/api/provisioning/*` path answers `404`.
+
+**Turn it on** (on your own machine, never on the server):
+
+```bash
+TOKEN=$(openssl rand -hex 32)                      # keep: this is the control plane's secret
+printf %s "$TOKEN" | shasum -a 256 | cut -d' ' -f1  # put THIS hash in the server's .env
+```
+
+Set `PROVISIONING_TOKEN_SHA256=<hash>` in the server's `.env`, restart the app, then check
+`GET /api/provisioning/v1/whoami` returns `200`.
+
+**Auth:** only `Authorization: Bearer <TOKEN>`. A dashboard cookie, the CLI token, `x-api-key`,
+`?key=` and "local request" are all refused. A wrong token gets `401`; repeated wrong tokens
+from one address get `429` (a correct token is never throttled).
+
+```bash
+B=https://gateway.korsi.ai/api/provisioning/v1; H="Authorization: Bearer $TOKEN"
+curl -H "$H" $B/whoami
+curl -X PUT  -H "$H" -H 'content-type: application/json' $B/consumers/inst-1 \
+  -d '{"displayName":"Korsi demo","allowModels":["ag/gemini-3.8-flash"],"reason":"deploy"}'
+curl -X POST -H "$H" -H 'content-type: application/json' $B/consumers/inst-1/keys \
+  -d '{"label":"korsi-op:3f2a","reason":"deploy"}'          # the full key is in THIS reply only
+curl -H "$H" $B/consumers/inst-1/keys                        # never shows a full key
+curl -X POST -H "$H" -H 'content-type: application/json' $B/consumers/inst-1/keys/<keyId>/revoke -d '{"reason":"rotated"}'
+curl -X DELETE -H "$H" "$B/consumers/inst-1?reason=instance%20removed"   # revokes every key
+```
+
+| Call | Result |
+|---|---|
+| `PUT /consumers/{externalId}` | `201` created, `200` updated or unchanged. Idempotent. `409 consumer_disabled` if it was deleted |
+| `POST /consumers/{externalId}/keys` | `201` with the key. **Not** idempotent. `404` unknown consumer, `409` disabled, `422` over 100 active keys |
+| `GET /consumers/{externalId}/keys` | `200 {keys:[{id,label,keyPrefix,isActive,createdAt,revokedAt}]}` |
+| `POST …/keys/{keyId}/revoke` | `200`, idempotent (keeps the first `revokedAt`). `404` if the key is not this consumer's |
+| `DELETE /consumers/{externalId}` | `200 {externalId,disabledAt,revokedKeys}`, idempotent. `404` if it never existed |
+
+Errors are `{"error":"…","code":"…"}` with `unauthorized` 401, `not_found` 404,
+`consumer_disabled` 409, `invalid_request` 422, `rate_limited` 429, `internal_error` 500.
+
+Rules worth knowing:
+
+- **`externalId`**: 1–128 characters, letters, digits and `. _ : -`, starting with a letter or digit.
+- **Unknown fields are rejected (`422`)**, so a typo like `allowModel` cannot silently leave a key unrestricted.
+- **`allowModels`**: leaving it out of a later `PUT` keeps the stored list. `[]` means "no restriction".
+  Changing it updates the model access of every live key of that consumer in the same step.
+- **A revoked key stays revoked.** The dashboard cannot re-activate it, and deleting it there only revokes it.
+- **Recovering after a crash:** if the control plane minted a key but died before saving it, list the
+  keys, revoke any whose `label` carries that operation's id and that the control plane did not record,
+  then mint a new one. `label` is stored and returned exactly as sent.
+- Every change is written to an audit table in the same transaction. It never holds a token or a key.
+- Keys made this way appear in the dashboard as `korsi:<externalId>:<label>`.
+
+---
+
+## 14. Not yet verified
 
 - Maximum output actually achievable (reported 65,536). No test produced a reply that long.
 - Tool calling, vision input and the `/v1/messages` and `/v1/responses` formats.

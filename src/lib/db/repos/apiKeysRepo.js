@@ -13,6 +13,12 @@ function rowToKey(row) {
     isActive: row.isActive === 1 || row.isActive === true,
     createdAt: row.createdAt,
     access: keyAccessFromColumns(row.accessRestricted, row.accessAllow),
+    // Provisioning ownership; all null for keys created in the dashboard.
+    externalId: row.externalId ?? null,
+    label: row.label ?? null,
+    createdBy: row.createdBy ?? null,
+    revokedAt: row.revokedAt ?? null,
+    revokeReason: row.revokeReason ?? null,
   };
 }
 
@@ -65,6 +71,8 @@ export async function updateApiKey(id, data) {
     const row = db.get(`SELECT * FROM apiKeys WHERE id = ?`, [id]);
     if (!row) return;
     const merged = { ...rowToKey(row), ...data };
+    // A revoked key stays revoked: the dashboard toggle must not bring it back to life.
+    if (row.revokedAt) merged.isActive = false;
     const cols = keyAccessToColumns(merged.access);
     db.run(
       `UPDATE apiKeys SET key = ?, name = ?, machineId = ?, isActive = ?, accessRestricted = ?, accessAllow = ? WHERE id = ?`,
@@ -77,8 +85,22 @@ export async function updateApiKey(id, data) {
 
 export async function deleteApiKey(id) {
   const db = await getAdapter();
-  const res = db.run(`DELETE FROM apiKeys WHERE id = ?`, [id]);
-  return (res?.changes ?? 0) > 0;
+  let found = false;
+  db.transaction(() => {
+    const row = db.get(`SELECT createdBy, revokedAt FROM apiKeys WHERE id = ?`, [id]);
+    if (!row) return;
+    found = true;
+    if (row.createdBy === "provisioning") {
+      // Revoke instead of erasing, so the key's usage history keeps its owner.
+      db.run(
+        `UPDATE apiKeys SET isActive = 0, revokedAt = COALESCE(revokedAt, ?), revokeReason = COALESCE(revokeReason, ?) WHERE id = ?`,
+        [new Date().toISOString(), "deleted from dashboard", id]
+      );
+    } else {
+      db.run(`DELETE FROM apiKeys WHERE id = ?`, [id]);
+    }
+  });
+  return found;
 }
 
 export async function validateApiKey(key) {

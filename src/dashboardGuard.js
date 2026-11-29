@@ -3,6 +3,33 @@ import { getSettings, validateApiKey } from "@/lib/localDb";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import { verifyDashboardAuthToken } from "@/lib/auth/dashboardSession";
 import { hasTrustedPeerHeaders } from "@/lib/auth/trustedPeer";
+import { checkProvisioningAuth, createFailureLimiter } from "@/lib/provisioningAuth";
+
+// Provisioning API (machine-to-machine). Its own door: only a Bearer token matching
+// PROVISIONING_TOKEN_SHA256 opens it. It is deliberately NOT in PUBLIC_PREFIXES, PUBLIC_API_PATHS
+// or any cookie/CLI-token/local-request rule, and it lives outside /api/v1 (a public LLM prefix).
+function isProvisioningPath(pathname) {
+  return pathname === "/api/provisioning" || pathname.startsWith("/api/provisioning/");
+}
+
+const provisioningFailures = (globalThis.__provisioningFailures ??= createFailureLimiter());
+
+function provisioningGate(request) {
+  const state = checkProvisioningAuth(request.headers.get("authorization"));
+  if (state === "off") return NextResponse.json({ error: "Not found", code: "not_found" }, { status: 404 });
+  if (state === "ok") return NextResponse.next();
+  // Behind a proxy every caller can share one address, so failures are counted but a valid token
+  // is never throttled (see createFailureLimiter).
+  const ip = hasTrustedPeerHeaders(request) ? request.headers.get("x-9r-real-ip") || "unknown" : "unknown";
+  const { limited, retryAfterSec } = provisioningFailures.hit(ip);
+  if (limited) {
+    return NextResponse.json(
+      { error: "Too many failed attempts", code: "rate_limited" },
+      { status: 429, headers: { "Retry-After": String(retryAfterSec) } }
+    );
+  }
+  return NextResponse.json({ error: "Unauthorized", code: "unauthorized" }, { status: 401 });
+}
 
 const CLI_TOKEN_HEADER = "x-9r-cli-token";
 const CLI_TOKEN_SALT = "9r-cli-auth";
@@ -210,6 +237,9 @@ export const __test__ = {
 
 export async function proxy(request) {
   const { pathname } = request.nextUrl;
+
+  // First, before every other rule: provisioning answers to its own token and nothing else.
+  if (isProvisioningPath(pathname)) return provisioningGate(request);
 
   // Local-only gate for spawn-capable / host-secret routes.
   if (LOCAL_ONLY_PATHS.some((p) => pathname.startsWith(p))) {
