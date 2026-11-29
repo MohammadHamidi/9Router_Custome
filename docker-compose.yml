@@ -1,9 +1,12 @@
 services:
   9router:
-    # Built from this checkout so the fork's features (chat page, request queue, privacy tunnel) are
-    # included. The upstream image decolua/9router does not contain them.
+    # The fork's features (chat page, request queue, privacy tunnel) are NOT in the upstream image
+    # decolua/9router. This image is built by CI on every push to main
+    # (.github/workflows/build-main.yml): `docker compose pull 9router && docker compose up -d 9router`.
+    # Pin or roll back a build with IMAGE_TAG=sha-<7 chars>. `docker compose up --build` still builds
+    # from this checkout instead (needs a machine with about 3 GB of free memory).
     build: .
-    image: 9router-fork:local
+    image: ${NINEROUTER_IMAGE:-ghcr.io/mohammadhamidi/9router_custome}:${IMAGE_TAG:-main}
     container_name: 9router
     restart: always
     ports:

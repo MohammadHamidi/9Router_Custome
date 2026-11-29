@@ -130,6 +130,26 @@ docker build \
   -t 9router .
 ```
 
+## Deploy a CI build (this fork)
+
+Every push to `main` builds the image on GitHub (`.github/workflows/build-main.yml`) and publishes
+`ghcr.io/mohammadhamidi/9router_custome:sha-<7 chars>` plus `:main`. The server pulls it instead of
+compiling Next.js, which needs more memory than a 4 GB machine has spare.
+
+```bash
+cd /opt/9router && git pull --ff-only origin main        # picks up compose/.env.example changes
+IMAGE_TAG=sha-4d91f26 docker compose pull 9router        # a commit tag; use :main for the newest
+IMAGE_TAG=sha-4d91f26 docker compose up -d 9router
+```
+
+- **Roll back:** run the same two commands with the previous commit's tag.
+- **Keep the tag across restarts:** put `IMAGE_TAG=sha-...` in `.env`, otherwise a later plain
+  `docker compose up -d` falls back to `:main`.
+- **Database:** migrations run when the container starts. Copy the data volume first for a release
+  that changes the schema.
+- The package must be public (GitHub → Packages → the image → Package settings → Change visibility),
+  or the server needs `docker login ghcr.io` with a read-only token.
+
 ## Publish (automatic via CI)
 
 Push a Docker-safe semver git tag `vX.Y.Z` (or a prerelease such as `vX.Y.Z-rc.1`) → GitHub Actions builds `linux/amd64` and `linux/arm64` on native runners, health-checks each platform image, verifies the resulting manifest and `/api/health`, then publishes:
