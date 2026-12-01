@@ -29,6 +29,15 @@ export function stripThinkingSuffix(model) {
   return m ? m[1].trim() : model;
 }
 
+export function withProviderThinking(body, providerThinking) {
+  const mode = providerThinking?.mode;
+  if (!mode || mode === "auto") return body;
+  if (mode === "on" && !body.thinking) return { ...body, thinking: { type: "enabled", budget_tokens: 10000 } };
+  if (mode === "off" && !body.thinking) return { ...body, thinking: { type: "disabled" } };
+  if (!body.reasoning_effort) return { ...body, reasoning_effort: mode };
+  return body;
+}
+
 // Parse model-name suffix "model(value)" → { cleanModel, override }.
 // value: level name (high) | number (8192) | auto | none. null override when absent.
 export function parseSuffix(model) {

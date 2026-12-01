@@ -23,6 +23,15 @@ export const CACHE_TTL = {
   modelAlias: 3600  // 1 hour
 };
 
+export const ANTIGRAVITY_MODEL_FALLBACK = {
+  catalogTtlMs: 5 * 60_000,
+  unavailableTtlMs: 2 * 60_000,
+  catalogErrorTtlMs: 30_000,
+  catalogTimeoutMs: 3_000,
+  maxAttemptsPerAccount: 5,
+  maxCachedModelsPerAccount: 128,
+};
+
 // Memory management config
 export const MEMORY_CONFIG = {
   sessionTtlMs: 2 * 60 * 60 * 1000,
