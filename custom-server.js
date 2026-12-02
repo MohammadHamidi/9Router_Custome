@@ -46,6 +46,25 @@ function startBackgroundTokenRefreshFromCustomServer() {
     });
 }
 
+// Extra reverse proxies to trust besides loopback: exact addresses, comma separated, from
+// TRUSTED_PROXY_IPS. Behind Docker a proxy on the host reaches the container from the bridge
+// gateway (for example 172.18.0.1), not from loopback, so without this every visitor looks like one
+// address and a handful of bad logins lock everybody out.
+// Set it ONLY when the published port is bound to loopback (127.0.0.1:PORT) so that the proxy is
+// the sole way in; otherwise anyone could connect through the same bridge address and forge
+// X-Real-IP. Empty (the default) changes nothing. Read per request, so a change needs no rebuild.
+const stripV4Mapped = (ip) => String(ip || "").replace(/^::ffff:/i, "");
+let trustedProxiesRaw = null;
+let trustedProxies = new Set();
+function isTrustedProxyPeer(socketIp) {
+  const raw = process.env.TRUSTED_PROXY_IPS || "";
+  if (raw !== trustedProxiesRaw) {
+    trustedProxiesRaw = raw;
+    trustedProxies = new Set(raw.split(",").map((s) => stripV4Mapped(s.trim())).filter(Boolean));
+  }
+  return trustedProxies.has(stripV4Mapped(socketIp));
+}
+
 // Wrap Next standalone HTTP server: derive client IP from the TCP socket
 // (unspoofable) and strip client-supplied forwarding headers so downstream
 // rate-limiting keys on the real peer address instead of attacker-controlled XFF.
@@ -59,10 +78,11 @@ http.createServer = (...args) => {
     const xRealIp = req.headers["x-real-ip"];
     const viaProxy = !!(xff || xRealIp);
     const isLoopbackProxy = socketIp === "127.0.0.1" || socketIp === "::1" || socketIp === "::ffff:127.0.0.1";
-    // Trust forwarding headers only when the TCP peer is a local reverse proxy.
-    // Direct/public sockets remain keyed by the unspoofable peer address.
+    // Trust forwarding headers only when the TCP peer is a local reverse proxy (loopback, or an
+    // address listed in TRUSTED_PROXY_IPS). Direct/public sockets remain keyed by the
+    // unspoofable peer address.
     const proxyIp = xRealIp || (xff ? String(xff).split(",")[0].trim() : "");
-    const ip = isLoopbackProxy && proxyIp ? proxyIp : socketIp;
+    const ip = (isLoopbackProxy || isTrustedProxyPeer(socketIp)) && proxyIp ? proxyIp : socketIp;
     delete req.headers["x-9r-real-ip"];
     delete req.headers["x-forwarded-for"];
     delete req.headers["x-9r-via-proxy"];

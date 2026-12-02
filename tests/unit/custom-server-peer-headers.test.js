@@ -68,6 +68,58 @@ describe("custom-server peer header sanitizing", () => {
     expect(headers["x-forwarded-for"]).toBeUndefined();
   });
 
+  // A request cannot arrive from a Docker bridge address on the machine running the tests, so
+  // hand the wrapper a request that claims to have. The wrapper only reads socket.remoteAddress
+  // and the headers.
+  describe("TRUSTED_PROXY_IPS (a proxy that is not on loopback)", () => {
+    const original = process.env.TRUSTED_PROXY_IPS;
+    afterAll(() => {
+      if (original === undefined) delete process.env.TRUSTED_PROXY_IPS;
+      else process.env.TRUSTED_PROXY_IPS = original;
+    });
+
+    function through(peer, headers) {
+      let seen;
+      const s = http.createServer((req) => { seen = req.headers; });
+      s.emit("request", { socket: { remoteAddress: peer }, headers: { ...headers } }, {});
+      return seen;
+    }
+    const forwarded = { "x-real-ip": "203.0.113.9", "x-forwarded-for": "203.0.113.9" };
+
+    it("by default keeps the bridge address, so nothing changes unless it is set", () => {
+      delete process.env.TRUSTED_PROXY_IPS;
+      const h = through("172.18.0.1", forwarded);
+      expect(h["x-9r-real-ip"]).toBe("172.18.0.1");
+      expect(h["x-9r-via-proxy"]).toBe("1");
+    });
+
+    it("adopts the forwarded address when the peer is listed", () => {
+      process.env.TRUSTED_PROXY_IPS = "172.18.0.1";
+      const h = through("172.18.0.1", forwarded);
+      expect(h["x-9r-real-ip"]).toBe("203.0.113.9");
+      expect(h["x-9r-via-proxy"]).toBe("1");
+      expect(h["x-forwarded-for"]).toBeUndefined();
+    });
+
+    it("matches the IPv4-mapped form and tolerates spaces and empty entries", () => {
+      process.env.TRUSTED_PROXY_IPS = " 10.9.9.9 , ,172.18.0.1,";
+      expect(through("::ffff:172.18.0.1", forwarded)["x-9r-real-ip"]).toBe("203.0.113.9");
+    });
+
+    it("ignores forwarded headers from a peer that is not listed (cannot be forged)", () => {
+      process.env.TRUSTED_PROXY_IPS = "172.18.0.1";
+      const h = through("198.51.100.77", { "x-real-ip": "10.0.0.1", "x-forwarded-for": "10.0.0.1" });
+      expect(h["x-9r-real-ip"]).toBe("198.51.100.77");
+    });
+
+    it("still stamps the trust token and drops a forged peer header", () => {
+      process.env.TRUSTED_PROXY_IPS = "172.18.0.1";
+      const h = through("172.18.0.1", { ...forwarded, "x-9r-real-ip": "6.6.6.6", "x-9r-peer-token": "forged" });
+      expect(h["x-9r-real-ip"]).toBe("203.0.113.9");
+      expect(h["x-9r-peer-token"]).toBe(process.env.NINEROUTER_PEER_TOKEN);
+    });
+  });
+
   // chat.js snapshots every client header into the request detail. Anything that grants
   // access must not survive into a record the dashboard renders and cloud sync uploads.
   it("keeps the peer token out of persisted request details", () => {
